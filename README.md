@@ -60,6 +60,18 @@ print(df[["date", "title", "regulation", "type"]])
 
 All sources are public. No API keys required.
 
+EUR-Lex updates request up to 200 rows per page and revisit the last cached
+**document date** inclusively. An update reports an error for EUR-Lex without
+caching partial pages if a request fails, the endpoint reports incomplete or
+repeated results, or the 50-page safety limit is reached before exhaustion.
+Existing URLs are upserted, so revisiting a date does not create duplicate
+cache entries (the update's processed-item count can include existing items).
+
+Offset pagination assumes the ordered upstream results remain stable during
+an update; the endpoint does not provide a snapshot. This is not a historical
+backfill and does not guarantee discovery of documents published later with a
+document date earlier than the cached date.
+
 ## LLM Classification (Optional)
 
 For higher classification accuracy, provide an LLM API key.
