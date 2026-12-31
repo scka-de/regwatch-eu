@@ -1,10 +1,13 @@
-from datetime import date
+from datetime import date, timedelta
 
+import httpx
 import pytest
 
+from regwatch import RegWatch
 from regwatch.models import RawChange
 from regwatch.regulations import ALL_REGULATIONS
 from regwatch.regulations.dora import dora
+from regwatch.sources import eurlex
 from regwatch.sources.eurlex import EurLexSource
 
 
@@ -161,3 +164,146 @@ def test_eurlex_fetch_live():
         assert r.title
         assert r.url
         assert r.date
+
+
+def _bindings(start, stop, day):
+    return [
+        {
+            "cellarURI": {"value": f"https://example.com/doc/{i:05d}"},
+            "date": {"value": day.isoformat()},
+            "title": {"value": f"DORA document {i:05d}"},
+        }
+        for i in range(start, stop)
+    ]
+
+
+def _page(bindings, status=200):
+    return httpx.Response(
+        status,
+        json={"results": {"bindings": bindings}},
+        request=httpx.Request("POST", eurlex.SPARQL_ENDPOINT),
+    )
+
+
+def test_eurlex_fetch_all_pages_counts_raw_bindings(monkeypatch):
+    """A skipped malformed row must not make a full raw page look complete."""
+    day = date(2026, 3, 15)
+    first = _bindings(0, 200, day)
+    first[10]["title"]["value"] = ""
+    pages = iter([_page(first), _page(_bindings(200, 207, day))])
+    queries = []
+
+    def post(url, **kwargs):
+        assert url == eurlex.SPARQL_ENDPOINT
+        queries.append(kwargs["data"]["query"])
+        return next(pages)
+
+    monkeypatch.setattr(eurlex.httpx, "post", post)
+    changes = EurLexSource().fetch(day, [dora])
+
+    assert len(changes) == 206
+    assert {r.url for r in changes} == {
+        f"https://example.com/doc/{i:05d}" for i in range(207) if i != 10
+    }
+    assert len(queries) == 2
+    for query in queries:
+        assert 'FILTER(?date >= "2026-03-15"^^xsd:date)' in query
+        assert 'ORDER BY DESC(?date) ASC(STR(?cellarURI)) ASC(STR(?title))' in query
+        assert 'ASC(COALESCE(STR(?celex), ""))' in query
+        assert "LIMIT 200" in query
+    assert "OFFSET 0" in queries[0]
+    assert "OFFSET 200" in queries[1]
+
+
+def test_eurlex_fetch_exact_page_requests_empty_page(monkeypatch):
+    day = date(2026, 3, 15)
+    pages = iter([_page(_bindings(0, 200, day)), _page([])])
+    queries = []
+
+    def post(url, **kwargs):
+        queries.append(kwargs["data"]["query"])
+        return next(pages)
+
+    monkeypatch.setattr(eurlex.httpx, "post", post)
+    assert len(EurLexSource().fetch(day, [dora])) == 200
+    assert len(queries) == 2
+    assert "OFFSET 200" in queries[1]
+
+
+def test_eurlex_update_includes_late_same_day_document(monkeypatch, tmp_path):
+    day = date.today() - timedelta(days=1)
+    documents = _bindings(0, 1, day)
+    queries = []
+
+    def post(url, **kwargs):
+        query = kwargs["data"]["query"]
+        queries.append(query)
+        # Emulate endpoint date-boundary semantics on the second update.
+        exclusive = f'FILTER(?date > "{day.isoformat()}"^^xsd:date)' in query
+        return _page([] if exclusive else documents)
+
+    monkeypatch.setattr(eurlex.httpx, "post", post)
+    with RegWatch(cache_dir=str(tmp_path / "cache")) as rw:
+        assert rw.update(source="eurlex")["eurlex"] == 1
+        documents.extend(_bindings(1, 2, day))
+        assert rw.update(source="eurlex")["eurlex"] >= 0
+        results = rw.check(since=day.isoformat(), sources=["eurlex"])
+        assert set(results["url"]) == {row["cellarURI"]["value"] for row in documents}
+        assert rw._cache.last_update("eurlex") == day
+    assert f'FILTER(?date >= "{day.isoformat()}"^^xsd:date)' in queries[1]
+
+
+def test_eurlex_update_later_page_failure_preserves_cache(monkeypatch, tmp_path):
+    old_day = date.today() - timedelta(days=2)
+    new_day = old_day + timedelta(days=1)
+    pages = iter([
+        _page(_bindings(0, 1, old_day)),
+        _page(_bindings(1, 201, new_day)),
+        _page([], 503),
+    ])
+    monkeypatch.setattr(eurlex.httpx, "post", lambda *args, **kwargs: next(pages))
+    with RegWatch(cache_dir=str(tmp_path / "cache")) as rw:
+        assert rw.update(source="eurlex")["eurlex"] == 1
+        assert rw.update(source="eurlex")["eurlex"] == -1
+        assert rw._cache.last_update("eurlex") == old_day
+        assert len(rw.check(since=old_day.isoformat(), sources=["eurlex"])) == 1
+
+
+def test_eurlex_fetch_page_cap_fails_instead_of_returning_partial(monkeypatch):
+    day = date(2026, 3, 15)
+    monkeypatch.setattr(eurlex, "SPARQL_MAX_PAGES", 2)
+    pages = iter([_page(_bindings(0, 200, day)), _page(_bindings(200, 400, day))])
+    monkeypatch.setattr(eurlex.httpx, "post", lambda *args, **kwargs: next(pages))
+    with pytest.raises(RuntimeError, match="page limit"):
+        EurLexSource().fetch(day, [dora])
+
+
+def test_eurlex_fetch_repeated_page_fails_instead_of_returning_partial(monkeypatch):
+    day = date(2026, 3, 15)
+    repeated = _page(_bindings(0, 200, day))
+    monkeypatch.setattr(eurlex.httpx, "post", lambda *args, **kwargs: repeated)
+    with pytest.raises(RuntimeError, match="overlap"):
+        EurLexSource().fetch(day, [dora])
+
+
+def test_eurlex_fetch_missing_bindings_is_failure(monkeypatch):
+    response = httpx.Response(
+        200, json={}, request=httpx.Request("POST", eurlex.SPARQL_ENDPOINT)
+    )
+    monkeypatch.setattr(eurlex.httpx, "post", lambda *args, **kwargs: response)
+    with pytest.raises(RuntimeError, match="bindings"):
+        EurLexSource().fetch(date(2026, 3, 15), [dora])
+
+
+
+def test_eurlex_fetch_rejects_reported_partial_response(monkeypatch):
+    day = date(2026, 3, 15)
+    response = httpx.Response(
+        200,
+        json={"results": {"bindings": _bindings(0, 1, day)}},
+        headers={"X-SQL-State": "S1TAT"},
+        request=httpx.Request("POST", eurlex.SPARQL_ENDPOINT),
+    )
+    monkeypatch.setattr(eurlex.httpx, "post", lambda *args, **kwargs: response)
+    with pytest.raises(RuntimeError, match="incomplete"):
+        EurLexSource().fetch(day, [dora])
