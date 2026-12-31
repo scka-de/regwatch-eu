@@ -16,7 +16,7 @@ from regwatch.classifier import (
 from regwatch.models import ClassifiedChange, make_change_id
 from regwatch.registry import get_regulations, get_sources
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 logger = logging.getLogger(__name__)
 DEFAULT_CACHE_DIR = str(Path.home() / ".regwatch")
 DEFAULT_INITIAL_LOOKBACK_DAYS = 180
