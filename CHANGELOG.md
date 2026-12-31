@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.1] - 2026-12-31
+
+### Fixed
+- Fetch EUR-Lex results in deterministically ordered, bounded pages rather than silently truncating at 200 rows.
+- Include the last cached document date in the next update to recover same-day late arrivals without duplicate cache entries.
+- Reject incomplete EUR-Lex results before caching when a page fails, overlaps, is malformed, reports partial results, or the 50-page safety bound is reached without exhaustion.
+
+### Notes
+- Offset pagination assumes a stable upstream result set; the endpoint does not supply a snapshot. Older late-arriving or historically missed documents require backfill.
+- No cache schema, API, ESMA, or EBA changes.
+
 ## [0.1.0] - 2026-03-29
 
 ### Added
